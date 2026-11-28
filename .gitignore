@@ -20,6 +20,18 @@ redteam/authorization.local.json
 *_audit.jsonl
 *_audit.log
 *.ledger.json
+# per-run outputs on TARGETS -- never commit (defense-in-depth; the public repo carries code, not runs):
+code_exploit_ledger.jsonl
+*_ledger.jsonl
+*_result.json
+hunt_*.jsonl
+agent_hunt_*.jsonl
+frontier_*.jsonl
+coder_events.jsonl
+rag/bandit_state.json
+rag/sig_yield.json
+_bench_*/
+*.hunt.log
 aegis_operator_ledger.json
 aegis_operator_memory.json
 aegis_operator_findings.jsonl
