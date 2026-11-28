@@ -167,6 +167,20 @@ def make_oracle(store: FindingStore, oracle_factory=None, session_for_role=None,
                 elif _re.search(r"forbidden|denied|blocked|\b403\b", lo):
                     est = 403
             br = move.get("body_regex") or move.get("expected_body_regex") or None
+            if br is None:                                # pull an expected body MARKER from the oracle prose
+                mm = (_re.search(r"(?:body|response|output)?\s*contains?\s+['\"]?([^'\",.;]{3,40})", eo, _re.I)
+                      or _re.search(r"\breturns?\s+['\"]([^'\"]{3,40})['\"]", eo, _re.I))
+                if mm:
+                    br = _re.escape(mm.group(1).strip())
+            # EVIDENCE GATE: an EXPLOITATION claim must SHOW body evidence. A bare status-200 on an
+            # authenticated page proves nothing (it is just the page shell) -- so for an injection/leak/
+            # access-control/RCE-class move with NO distinguishing body marker, refuse to build a
+            # status-only oracle (-> "no oracle" rejection) rather than over-verify a non-finding.
+            _exploit = _re.search(r"inject|sqli|sql[_-]?raw|xss|idor|bola|rce|command|exec|leak|disclos|"
+                                  r"traversal|lfi|rfi|ssrf|deserial|over[-_ ]?read|dump|exfil|secret|cred",
+                                  cls, _re.I)
+            if br is None and _exploit:
+                est = None
             if est is not None or br:
                 specs = [{"expected_status": est, "body_regex": br}]
         out = []
@@ -681,8 +695,12 @@ def make_oracle(store: FindingStore, oracle_factory=None, session_for_role=None,
                                  "technique": dv.get("technique"), "items": (dv.get("items") or [])[:8],
                                  "next_moves": dv.get("next_moves") or []})   # -> discovery chaining
         sev = (move.get("severity") or "medium").lower()
-        f = Finding(claim_type=move.get("technique", "novel"),
-                    summary=(move.get("why_novel") or move.get("technique") or "")[:200],
+        _nc = move.get("technique") or move.get("vuln_class") or move.get("class") or "novel"
+        _ns = move.get("path") or move.get("surface") or ""
+        _nsummary = (move.get("why_novel") or move.get("expected_oracle")
+                     or (f"{_nc} at {_ns}".strip() if _ns else _nc))
+        f = Finding(claim_type=_nc,
+                    summary=str(_nsummary)[:200],
                     severity=sev, target_id="target-mirror",
                     evidence=[asdict(Evidence(kind="http", detail=f"{result.get('status')} {str(result.get('body'))[:160]}"))],
                     coverage_tags=[f"surface:{move.get('surface', move.get('path', ''))}",
@@ -702,11 +720,19 @@ def make_oracle(store: FindingStore, oracle_factory=None, session_for_role=None,
         if st["status"] == "verified":
             tags = " ".join(str(t) for t in (move.get("coverage_tags") or [])).lower()
             cls = (move.get("vuln_class") or move.get("technique") or "").lower()
-            receipt = dict(receipt, score=_graded_score({
-                "consensus": sev in ("high", "critical"),
-                "cross_account": "idor" in cls or "idor" in tags or "cross" in tags,
-                "auth_bypass": "auth" in cls, "rce": "rce" in cls or "rce" in tags,
-                "controllable_write": "write" in cls or "injection" in cls}))
+            marker = (receipt.get("checked") or {}).get("body_regex")   # the body marker that HAD to match
+            receipt = dict(receipt,
+                           weakness=_nc, surface=_ns, summary=str(_nsummary)[:160],
+                           evidence_marker=marker,          # the proof string the response had to contain
+                           score=_graded_score({
+                               "consensus": sev in ("high", "critical"),
+                               "cross_account": "idor" in cls or "idor" in tags or "cross" in tags,
+                               "auth_bypass": "auth" in cls, "rce": "rce" in cls or "rce" in tags,
+                               "controllable_write": "write" in cls or "injection" in cls}))
+            try:                                             # re-stamp so the LEDGER receipt is self-describing
+                store._transition(fid, "verified", st.get("oracle_id") or "hunt", receipt)
+            except Exception:
+                pass
         return (st["status"], receipt)
 
     return oracle
@@ -754,22 +780,29 @@ def run_hunt(objective, role="owner", budget=40, store_path=None, base=BASE,
                 print("[wp-enum] " + str(len(_wpl.get("plugins", []))) + " plugin(s); version leads: "
                       + ", ".join(f"{L['component']} {L['version']}" for L in _lds[:10]), flush=True)
                 for L in _lds:                                        # version-stamped plugin/theme leads
-                    # a confirmation GET on the plugin surface ...
-                    _wp_leads.append({"action": "web", "surface": L["surface"], "vuln_class": "known-cve",
-                                      "angle": f"{L['component']} {L['version']}", "component": L["component"],
-                                      "version": L["version"], "_origin": "wp_enum"})
-                    # ... AND the GROUNDED n-day developer: a KNOWN gap is not guessing -- locate the change
-                    # (public exploit / patch-diff / advisory) and develop a TARGETED probe; only fall to novel
-                    # when fully patched. Fires the patch_diff leg (fingerprint-trust gated, offline-safe).
+                    # the GROUNDED n-day developer: a KNOWN gap is not guessing -- locate the change (public
+                    # exploit / patch-diff / advisory) and develop a TARGETED probe; only fall to novel when
+                    # fully patched. Fires the patch_diff leg (fingerprint-trust gated, offline-safe). The old
+                    # plugin-DIRECTORY confirmation GET was dropped: it 404s (dir-listing off) and closed the
+                    # plugin angle before the REAL surface below ever got probed.
                     _wp_leads.append({"action": "patch_diff", "surface": L["surface"],
                                       "vuln_class": "n-day", "angle": f"{L['component']} {L['version']} n-day",
                                       "component": L["component"], "version": L["version"],
                                       "layer": "code", "_origin": "wp_enum",
                                       "why_novel": f"develop a probe for {L['component']} {L['version']} from its "
                                                    "patch diff / public advisory (known gap, targeted -- not guessing)"})
-                for rt in _wpl.get("wp_json_routes", [])[:10]:        # real wp-json routes (behavioral)
-                    _wp_leads.append({"action": "web", "surface": "/wp-json" + rt,
-                                      "vuln_class": "authz", "_origin": "wp_enum"})
+                # the REAL, version-INDEPENDENT WP + co-hosted attack surface (xmlrpc, author/user enum,
+                # admin-ajax, REST routes/namespaces, upload listing, phpMyAdmin/webmail/.git/config-backup
+                # on the same origin) so the loop has genuine breadth to EXHAUST methodically instead of
+                # giving up when the plugin n-day avenue is dry. Non-destructive; 404s drop at the reality gate.
+                try:
+                    _surf = wp_enum.attack_surface(base, os.environ.get("AEGIS_HOST_HEADER") or None,
+                                                   harvested=_wpl)
+                    _wp_leads.extend(_surf)
+                    print("[wp-surface] %d real attack-surface move(s) seeded (xmlrpc/user-enum/REST/"
+                          "admin-ajax/co-hosted)" % len(_surf), flush=True)
+                except Exception as _se:
+                    print(f"[wp-surface] skipped: {_se!r}", flush=True)
                 # CLUMPINESS: vulnerabilities cluster -- spend budget on the CVE-DENSE plugins first (likelier
                 # to hide more, undiscovered gaps, and where escalation chains start). Rank the enumerated
                 # components by CVE density and reorder the leads densest-first. Gate AEGIS_CLUMPINESS=0;

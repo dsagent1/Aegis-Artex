@@ -142,10 +142,29 @@ def parse_curl(code: str):
     mm = re.search(r"-X\s*([A-Z]+)", line)
     if mm: method = mm.group(1).upper()
     data = None
-    md = re.search(r"-d\s*'([^']*)'|-d\s*\"([^\"]*)\"|--data(?:-raw)?\s*'([^']*)'", line)
-    if md:
-        data = next(g for g in md.groups() if g is not None)
-        if method == "GET": method = "POST"
+    # collect ALL inline data flags (-d / --data / --data-raw / --data-binary / --data-urlencode); several allowed.
+    # A coder's GET exploit routinely uses `-G --data-urlencode "id=PAYLOAD"`, which the old single -d regex
+    # dropped entirely (data=None) -> the injected param never reached the target -> the exploit silently failed.
+    data_parts = []
+    for dm in re.finditer(r"(?:--data-urlencode|--data-raw|--data-binary|--data|-d)\s*'([^']*)'"
+                          r"|(?:--data-urlencode|--data-raw|--data-binary|--data|-d)\s*\"([^\"]*)\"", line):
+        g = dm.group(1) if dm.group(1) is not None else dm.group(2)
+        if g:
+            data_parts.append(g)
+    if data_parts:
+        use_get = bool(re.search(r"(?:^|\s)-G\b|\s--get\b", line)) and not re.search(r"-X\s*POST", line)
+        if use_get:                                    # -G: data belongs in the GET QUERY STRING, not a body
+            from urllib.parse import quote as _q
+            def _kv(p):
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    return k + "=" + _q(v, safe="")
+                return p
+            path = path + ("&" if "?" in path else "?") + "&".join(_kv(p) for p in data_parts)
+            method = "GET"
+        else:
+            data = "&".join(data_parts)
+            if method == "GET": method = "POST"
     headers = {}
     for hm in re.finditer(r"-H\s*'([^']*)'|-H\s*\"([^\"]*)\"", line):
         h = hm.group(1) or hm.group(2)

@@ -21,7 +21,7 @@ Same callable contract as IterativeHunt:
     oracle(result) -> (verdict, receipt)    # deterministic ground truth "verified"/"rejected"
 """
 from __future__ import annotations
-import os, sys, time
+import os, sys, time, re
 from concurrent.futures import ThreadPoolExecutor, FIRST_COMPLETED, wait
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -37,12 +37,17 @@ def _vclass(m):  return _hypo_identity(m)[2]
 
 class MultiAgentHunt:
     def __init__(self, brainstorm, execute, oracle, *, budget=40, n_agents=4,
-                 max_board_rounds=15, seed_moves=None, per_agent_brainstorm=False,
+                 max_board_rounds=15, min_board_rounds=0, seed_moves=None, per_agent_brainstorm=False,
                  phase="probe", **ih_kw):
         self.brainstorm, self.execute, self.oracle = brainstorm, execute, oracle
         self.budget = budget
         self.n_agents = max(1, n_agents)
         self.max_board_rounds = max_board_rounds
+        # min_board_rounds: FORCE at least this many board brainstorm rounds even while deep-gen keeps the
+        # candidate pool full. Without it, mutate/deepen follow-ups refill candidates after every attempt so
+        # `avail` never drops below n_agents -> the board never fires -> the CODE-WRITERS never get a novel
+        # move to write -> the hunt only REACHES surfaces, never auto-WRITES exploits for them. 0 = legacy.
+        self.min_board_rounds = min_board_rounds
         self.seed_moves = list(seed_moves or [])
         self.per_agent_brainstorm = per_agent_brainstorm   # False = central generation (cost-optimal default)
         self.phase = phase
@@ -180,8 +185,28 @@ class MultiAgentHunt:
         # code_writer write it now, bounded per direction (mirrors IterativeHunt line 950). Offline-safe.
         try:
             ih = self._ih
-            if getattr(ih, "code_writer", None) and (move.get("needs_code")
-                                                     or (move.get("new_code") and not move.get("code"))):
+            if not getattr(ih, "code_writer", None):
+                return move
+            wants = bool(move.get("needs_code") or (move.get("new_code") and not move.get("code")))
+            # DEPTH: an EXPLOITATION-class move with no code is otherwise verified (or now rejected) on a weak
+            # status claim. Instead, route it to the CODER so it WRITES + TESTS a real exploit probe -- which is
+            # then confirmed ONLY on its own executed evidence (probe_verified) or honestly rejected. This is
+            # how a "finding" becomes a demonstrated exploit, not a claim. Gated by AEGIS_FORCE_EXPLOIT_CODE.
+            if not wants and not move.get("code") \
+                    and os.environ.get("AEGIS_FORCE_EXPLOIT_CODE", "1") != "0":
+                cls = " ".join(str(move.get(k, "")) for k in
+                               ("vuln_class", "class", "technique", "why_novel", "expected_oracle")).lower()
+                if re.search(r"inject|sqli|sql[_-]?raw|xss|idor|bola|rce|command|exec|lfi|rfi|ssrf|"
+                             r"traversal|deserial|auth[-_ ]?bypass|leak|disclos|dump|exfil|path[-_ ]?trav", cls):
+                    surf = move.get("path") or move.get("surface") or target
+                    move = dict(move, needs_code=True, new_code=(
+                        move.get("new_code") or move.get("why_novel")
+                        or (f"Exploit the {cls.strip()[:80]} at {surf}. Develop a runnable probe that actually "
+                            f"demonstrates it against the target (use the authenticated session if one is "
+                            f"configured). ORACLE: a DISTINCTIVE string present ONLY in a successful-exploit "
+                            f"response (leaked data / injected output), never a generic page word.")))
+                    wants = True
+            if wants:
                 _dir = None
                 try:
                     import reach as _r
@@ -241,7 +266,11 @@ class MultiAgentHunt:
                     break
                 avail = [m for m in self.candidates
                          if _sig(m) not in self.claimed and _sig(m) not in self.st.tried]
-                if len(avail) < self.n_agents:
+                # FORCE the board to meet its minimum rounds even when deep-gen keeps candidates full, so the
+                # code-writers actually receive novel-code moves (not only when the pool happens to drain).
+                need_board = (self.board_rounds < self.min_board_rounds
+                              and (self.budget - self.executed - len(inflight)) > 0)
+                if len(avail) < self.n_agents or need_board:
                     self._refill(self._ctx(target, objective))
                 budget_left = self.budget - self.executed - len(inflight)
                 while len(inflight) < self.n_agents and budget_left > 0:

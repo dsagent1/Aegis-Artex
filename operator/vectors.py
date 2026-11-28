@@ -488,7 +488,7 @@ def _nc_trivial_marker(tok):
 
 
 def _novelcode_http_verdict(oracle_txt, check_verdict, status, body,
-                            baseline_status=None, baseline_body=None):
+                            baseline_status=None, baseline_body=None, control_body=None):
     """PURE real-witness verdict for a novel-code HTTP probe. Returns (verified: bool, notes: str).
 
     A novel-code probe is VERIFIED only if EVERY guard holds -- this kills the observed FP class where
@@ -527,7 +527,60 @@ def _novelcode_http_verdict(oracle_txt, check_verdict, status, body,
             return False, "spa_fallback (2xx identical to nonexistent-path baseline)"
         if tok and tok in (baseline_body or ""):
             return False, f"ambient-marker ('{tok[:20]}' present in nonexistent-path baseline)"
+    # BENIGN-CONTROL DIFFERENTIAL (code-quality gate): the SAME endpoint hit with the injection stripped.
+    # If the marker is present there too, it is AMBIENT page content (nav/chrome/first-row), NOT caused by the
+    # exploit -- e.g. 'admin' on an authenticated page, or a UNION that silently errored. Real exploitation must
+    # leak something the benign request does NOT return.
+    if tok and control_body is not None and tok in (control_body or ""):
+        return False, f"ambient-marker ('{tok[:20]}' present in benign-control response -- not exploit-caused)"
     return True, notes or "real-witness pass"
+
+
+_EXPLOIT_CLASSES = re.compile(r"sqli|sql[_-]?raw|sql.?inject|inject|xss|idor|bola|rce|command|cmd|exec|"
+                              r"lfi|rfi|ssrf|traversal|deserial|auth[-_ ]?bypass|dump|exfil", re.I)
+
+
+def _code_ledger_append(move, code, oracle_txt, tok, resp, b_status, b_body, ctrl_body, verified, notes, base):
+    """Append an AUDITABLE record of a coder-written probe to the code-exploit ledger: the verbatim CODE,
+    who wrote it, what it CLAIMED (oracle/marker), the differential EVIDENCE (marker present in the exploit
+    response, ABSENT in the benign-control + nonexistent baseline), and the VERDICT + reason. So anyone can
+    re-read the exact exploit and confirm it actually passed what it claimed -- not just trust a boolean.
+    Path: AEGIS_CODE_LEDGER (default operator/code_exploit_ledger.jsonl)."""
+    import json as _json, time as _time, hashlib as _hl
+    body = (getattr(resp, "text", "") or "")
+    def _present(b):
+        return bool(tok) and tok in (b or "")
+    def _snip(b):
+        if not tok or not b or tok not in b:
+            return ""
+        i = b.find(tok)
+        return b[max(0, i - 60):i + len(tok) + 40].replace("\n", " ")[:160]
+    vclass = str(move.get("vuln_class") or move.get("class") or move.get("technique") or "")
+    is_exploit = bool(_EXPLOIT_CLASSES.search(vclass) or _EXPLOIT_CLASSES.search(str(oracle_txt or "")))
+    rec = {
+        "ts": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
+        "verdict": "CONFIRMED" if verified else "REJECTED",
+        "kind": "exploit" if is_exploit else "probe",            # weaponised exploit vs recon/other code probe
+        "code_by": move.get("code_by") or (move.get("provenance") or {}).get("code_by"),
+        "vuln_class": vclass, "surface": move.get("surface") or move.get("path") or "",
+        "base": base, "claimed_oracle": (oracle_txt or "")[:200], "marker": tok,
+        "evidence": {
+            "exploit_response": {"status": getattr(resp, "status_code", None), "bytes": len(body),
+                                 "marker_present": _present(body), "snippet": _snip(body)},
+            "benign_control": {"fetched": ctrl_body is not None, "marker_present": _present(ctrl_body) if ctrl_body is not None else None},
+            "nonexistent_baseline": {"status": b_status, "marker_present": _present(b_body) if b_body is not None else None},
+        },
+        "reason": (notes or "").strip()[:200],
+        "code": (code or "")[:4000],
+    }
+    rec["sha256"] = _hl.sha256(_json.dumps(rec, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    path = os.environ.get("AEGIS_CODE_LEDGER") or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                               "code_exploit_ledger.jsonl")
+    try:
+        with open(path, "a", encoding="utf-8") as _f:
+            _f.write(_json.dumps(rec, default=str) + "\n")
+    except Exception:
+        pass
 
 
 def probe(move, ctx):
@@ -601,8 +654,44 @@ def probe(move, ctx):
                 b_status, b_body = bresp.status_code, (bresp.text or "")
             except Exception:
                 pass
+        # BENIGN-CONTROL: re-issue the SAME request with injection chars stripped from the query/body, so the
+        # verdict can require the marker be EXPLOIT-CAUSED (absent in the benign response), not ambient page
+        # content. This is the code-quality gate that kills the "marker is in the page anyway" false positive.
+        ctrl_body = None
+        if verdict == "pass":
+            try:
+                def _benign(v):
+                    s = str(v)
+                    # neutralise INJECTION payloads (sqli/xss/cmd) AND PATH/LFI params (file=, ../, /etc, .yml),
+                    # so the benign control fetches a harmless value -> a real exploit leaks what the control does not.
+                    if re.search(r"['\"<>;]|union\s+select|\bor\b\s+\d+\s*=\s*\d+|--|/\*|\bsleep\s*\(|"
+                                 r"\bselect\b|\bconcat\b|<script", s, re.I):
+                        return "1"
+                    if re.search(r"\.\.[\\/]|[\\/](etc|var|proc|root|home)[\\/]|\.ya?ml\b|\.ini\b|\.env\b|"
+                                 r"parameters|/config|passwd|/proc/|\bfile://|\bphp://", s, re.I):
+                        return "aegis_benign_control"   # path/LFI param -> harmless target in the control
+                    return v
+                cu = url
+                if "?" in url:
+                    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+                    sp = urlsplit(url)
+                    cu = urlunsplit((sp.scheme, sp.netloc, sp.path,
+                                     urlencode([(k, _benign(v)) for k, v in parse_qsl(sp.query, keep_blank_values=True)]),
+                                     sp.fragment))
+                ckw = {"timeout": 15, "headers": req["headers"] or None, "verify": False}
+                if kw.get("json") is not None:
+                    jb = kw["json"]
+                    ckw["json"] = {k: _benign(v) for k, v in jb.items()} if isinstance(jb, dict) else jb
+                elif isinstance(kw.get("data"), str) and "=" in kw["data"]:
+                    from urllib.parse import parse_qsl as _pq, urlencode as _ue
+                    ckw["data"] = _ue([(k, _benign(v)) for k, v in _pq(kw["data"], keep_blank_values=True)])
+                if cu != url or ckw.get("json") is not None or ckw.get("data") is not None:
+                    cresp = sess.request(req["method"], cu, **ckw)
+                    ctrl_body = cresp.text or ""
+            except Exception:
+                ctrl_body = None
         strong, vnotes = _novelcode_http_verdict(
-            oracle_txt, verdict, resp.status_code, (resp.text or ""), b_status, b_body)
+            oracle_txt, verdict, resp.status_code, (resp.text or ""), b_status, b_body, ctrl_body)
         if not strong and verdict == "pass":
             notes = (notes or "") + " | " + vnotes           # record WHY a check_oracle pass was rejected
         # #4 deceptive-target robustness: label the receipt with a deception verdict derived from the
@@ -619,6 +708,16 @@ def probe(move, ctx):
             _dec = "untested"
         else:
             _dec = ""
+        # AUDITABLE CODE LEDGER: record the exact exploit code, its claim, the differential evidence, and the
+        # verdict -- so a human can re-read what was written and confirm it passed what it claimed.
+        try:
+            _lm = _NC_MARKER.search(oracle_txt or "")
+            _ltok = _lm.group(1) if _lm else None
+            if _nc_trivial_marker(_ltok):
+                _ltok = None
+            _code_ledger_append(move, code, oracle_txt, _ltok, resp, b_status, b_body, ctrl_body, strong, vnotes, base)
+        except Exception:
+            pass
         return {"status": resp.status_code, "body": (resp.text or "")[:2000],
                 "probe": {"kind": "http", "verdict": "pass" if strong else "fail",
                           "notes": notes, "code": code[:400], "deception": _dec},

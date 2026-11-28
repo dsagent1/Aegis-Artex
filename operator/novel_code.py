@@ -60,8 +60,14 @@ def _direction(move) -> str:
 #     novel-code move, qwq-32b analyst picks the best, preferring agreement -- the DS<->KIMI convergence-
 #     trust signal. ~2x writer cost on novel-code moves only; single-writer fallback path stays available.
 PRIMARY_WRITER = "ds"
-FALLBACK_ORDER = ["ds", "kimi-k2.7-code", "qwen2.5-coder-32b", "llama-4-scout", "llama-3.3-70b"]
-ENSEMBLE_MODELS = ["ds", "kimi-k2.7-code"]
+# Reliable-writer order. llama-4-scout was DROPPED (2026-11-28): it started timing out on Cloudflare (>22s
+# reads) and became the SOLE bottleneck -- stalling the ensemble while writing nothing, while every other CF
+# writer answered in <1s. llama-3.3-70b (0.6s, comparable non-reasoning Llama) replaces it; qwen2.5-coder-32b
+# (0.9s) is the next fallback. A per-model call timeout also stops any future flaky writer from stalling.
+FALLBACK_ORDER = ["ds", "kimi-k2.7-code", "llama-3.3-70b", "qwen2.5-coder-32b"]
+# the default ensemble keeps a reliable NON-reasoning writer (llama-3.3-70b) so code is still produced when
+# ds is 402/unkeyed and kimi (reasoning) returns empty -- the failure that left the hunt writing zero probes.
+ENSEMBLE_MODELS = ["ds", "kimi-k2.7-code", "llama-3.3-70b"]
 
 
 def _fallback_order():
@@ -107,6 +113,37 @@ def _brief(move, context) -> str:
     ]
     if move.get("expected_oracle"):
         parts.append(f"EXPECTED OBSERVABLE: {move['expected_oracle']}.")
+    # EXPLOIT-WRITING GUIDANCE: tune the coder to produce a WORKING exploit, not a plausible-looking one.
+    # These encode the payload/marker nuances that make the difference between a confirmed hit and a silent
+    # miss (e.g. a bare `--` is not a valid MySQL comment; a marker must be a leaked value, not a page word).
+    _xc = " ".join(str(move.get(k, "")) for k in ("vuln_class", "class", "technique", "why_novel")).lower()
+    if re.search(r"sqli|sql[_-]?raw|inject", _xc):
+        parts.append(
+            "EXPLOIT GUIDANCE (SQL injection): "
+            "(1) SEND EVERY field the form requires, INCLUDING submit buttons (e.g. Submit=Submit, Login=Login) "
+            "and via the RIGHT method -- omitting the submit field means the query NEVER runs and you get the "
+            "empty page (the #1 silent failure). "
+            "(2) Break out of the quote, then prefer a COMMENT-FREE payload `' OR '1'='1`; or `' UNION SELECT "
+            "col1,col2 FROM table` -- for UNION you MUST match the original query's COLUMN COUNT and use the "
+            "REAL table/column names (don't guess: e.g. the leak columns are often user,password). "
+            "(2b) If your QUOTED payload just returns the normal page, the quote is being ESCAPED -- switch to "
+            "a NUMERIC injection with NO quotes and send it as POST, e.g. `id=1 UNION SELECT user,password FROM "
+            "users` (works when the parameter is used unquoted). Try method POST if GET did not inject. "
+            "(3) If you comment, end it `-- -` (a trailing char -- a bare `--` is not a valid MySQL comment). "
+            "(4) Build the request with ONE `--data-urlencode \"name=value\"` PER parameter -- NEVER join "
+            "parameters with `;` inside a single `-d` (that sends one broken field). Use `curl -G` for a GET "
+            "form (params go in the query) and `-X POST` only for a POST form -- match the form's real method; "
+            "DVWA-style vulnerability pages are usually GET. "
+            "(5) ORACLE = a DISTINCTIVE value the injection LEAKS (another user's value / a password hash), "
+            "present ONLY on success -- never a word already on the page.")
+    elif re.search(r"\bxss\b", _xc):
+        parts.append(
+            "EXPLOIT GUIDANCE (XSS): inject a UNIQUE random marker (e.g. inside `<script>` or an attribute "
+            "breakout) and set the ORACLE to that EXACT marker reflected UNESCAPED in the response.")
+    elif re.search(r"command|cmd|\brce\b|\bexec\b", _xc):
+        parts.append(
+            "EXPLOIT GUIDANCE (command injection): chain a benign command with DISTINCTIVE output, e.g. `;id` "
+            "-> ORACLE 'uid=', or `;echo AEGIS<rand>` -> that exact token. Non-destructive only (never erase).")
     if stack:
         parts.append("TARGET STACK: " + json.dumps(stack)[:400] + ".")
     # TRAINING GROUNDING (worked-before exemplars so the coders generalise instead of starting cold):
@@ -266,35 +303,82 @@ def _stamp(move, best, via, bench=None):
     return out
 
 
-def make_code_writer(models=None, analyst=None, max_tokens=2000):
+def make_code_writer(models=None, analyst=None, max_tokens=2000, verify=None, max_retries=None):
     """Return a code_writer(move, context) -> move for IterativeHunt(code_writer=...). The board's
     converged design: CO-LEAD writers ds + kimi-k2.7-code as a DS+KIMI ensemble (DEFAULT ON) picked by
     the qwq-32b analyst (convergence-trust); AEGIS_NOVEL_CODE_ENSEMBLE=0 falls back to the single-writer
     ordered path (ds -> kimi -> ...). max_tokens defaults to 2000 so kimi (reasoning coder) has the
     headroom to return final code instead of an empty reasoning-only reply.
     Stamps the best runnable, NON-DESTRUCTIVE probe onto the move (action='probe'). Offline-safe: on any
-    failure the move is returned unchanged (it runs as an ordinary move and the oracle judges it)."""
+    failure the move is returned unchanged (it runs as an ordinary move and the oracle judges it).
+
+    REVIEW / FIX-RETRY (the quality loop): if `verify(move_with_code, context) -> (confirmed, feedback)` is
+    wired, the writer RUNS the probe after writing; on a miss it feeds the diagnostic back and has the coder
+    ITERATE the exploit (bounded by max_retries / AEGIS_CODE_RETRIES, default 2) -- turning 'wrote something
+    plausible' into a demonstrated working exploit, or an honest give-up. No verify -> single-shot (legacy)."""
     ensemble = _ensemble_on()
+    if max_retries is None:
+        max_retries = int(os.environ.get("AEGIS_CODE_RETRIES", "2"))
+
+    def _candidates(brief):
+        """All runnable candidates for this brief: the full ensemble fan-out (several writers), else the
+        single-writer ordered fallback. Returns a list of {model, code, oracle} (possibly empty)."""
+        cands = []
+        if ensemble:
+            try:
+                import code_suggester as CS
+                outs = CS.suggest_all(brief, max_tokens=max_tokens, models=models or ENSEMBLE_MODELS)
+                cands = [o for o in (outs or []) if o and o.get("code")]
+            except Exception:
+                cands = []
+        if not cands:                                     # ensemble empty (ds 402 + kimi empty) -> fallback order
+            for model in (models or _fallback_order()):
+                best = _one(model, brief, max_tokens)
+                if best and best.get("code"):
+                    cands.append(best)
+                    if verify is None:                    # legacy single-shot: one is enough
+                        break
+        return cands
 
     def code_writer(move, context=None):
         if not isinstance(move, dict):
             return move
+        base_goal = str(move.get("new_code") or move.get("why_novel") or move.get("technique") or "")
         brief = _brief(move, context)
-        if ensemble:                                  # DS+Qwen fan-out + analyst pick (opt-in)
-            try:
-                import code_suggester as CS
-                outs = CS.suggest_all(brief, max_tokens=max_tokens, models=models or ENSEMBLE_MODELS)
-                best = _pick_best(outs, True if analyst is None else analyst)
-                if best and best.get("code"):
-                    return _stamp(move, best, "novel_code:ensemble", bench=list(outs))
-            except Exception:
-                pass
-            return move
-        # single primary + ordered fallback: first coder to yield runnable guarded code wins
-        for model in (models or _fallback_order()):
-            best = _one(model, brief, max_tokens)
-            if best and best.get("code"):
-                return _stamp(move, best, "novel_code")
+        # NO verifier -> single-shot: write candidates, pick the analyst's best, stamp (legacy behaviour).
+        if verify is None:
+            cands = _candidates(brief)
+            if not cands:
+                return move
+            best = _pick_best(cands, True if analyst is None else analyst) or cands[0]
+            return _stamp(move, best, "novel_code:ensemble" if ensemble else "novel_code", bench=cands)
+        # VERIFIER wired -> write SEVERAL exploits, PROBE EACH, keep the first that actually CONFIRMS; on a
+        # fully-failed attempt feed the best diagnostic back and iterate. This is the quality loop: a working
+        # exploit wins over a plausible one, and we stop honestly if none works.
+        last = None
+        for attempt in range(max_retries + 1):
+            cands = _candidates(brief)
+            if not cands:
+                break
+            last_fb = ""
+            for cand in cands:
+                trial = _stamp(move, cand, "novel_code:verified", bench=cands)
+                try:
+                    ok, fb = verify(trial, context)
+                except Exception:
+                    ok, fb = False, ""
+                if ok:
+                    trial["code_retries"] = attempt
+                    return trial                           # a DEMONSTRATED working exploit
+                last, last_fb = trial, (fb or last_fb)
+            if attempt < max_retries:                      # refine the brief with the failure and try again
+                brief = _brief(dict(move, new_code=(
+                    base_goal + f"\n\nATTEMPT {attempt + 1} FAILED: {last_fb}\nThe code was:\n"
+                    f"{((last.get('code') if last else '') or '')[:400]}\nFIX it and emit a corrected exploit."
+                )), context)
+        if last is not None:
+            last["code_retries"] = max_retries
+            return last                                    # best honest attempt; the real oracle still judges it
         return move
     return code_writer
 

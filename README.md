@@ -64,6 +64,22 @@ open-source offensive tooling.
   exploit out; confirmed grounding→working-probe wins are banked as few-shot lessons (`diff_lessons`).
   `patch_diff_bench` is the confirmable tuning harness that scores working-exploit-code-from-grounding
   against a live target.
+- **Code-writers that write WORKING exploits (quality loop + audit ledger)** — exploitation-class moves are
+  routed to the coders, which write a probe, run it, and keep it only if it **confirms** against a
+  **benign-control differential** (a finding counts only if it leaks data a benign request does not — no
+  bare-status claims, no ambient-marker false positives); misses feed a diagnostic back and the coder
+  **iterates** (bounded). Every attempt — code, claim, differential evidence, verdict — is appended to an
+  auditable **`code_exploit_ledger.jsonl`** so each exploit can be re-read and re-confirmed.
+- **Autonomous login + framework-path discovery** — `session_factory` can discover a login form from
+  credentials alone (finds the page, auto-detects fields, reads the hidden CSRF token, holds the session);
+  and high-signal unlinked dev/debug controllers are probed first (Symfony `app_dev.php`/`_profiler`, Laravel
+  `telescope`/`_ignition`, Spring `actuator`, `mod_status`, `composer.lock`, …), so a lean hunt autonomously
+  reaches an exposed debug interface instead of missing it.
+- **Mirror→prod confirmation (the last leg)** (`mirror_confirm.py`) — a weakness CONFIRMED on the contained
+  mirror can be confirmed **non-destructively (read-only, presence/fingerprint only — never pulls data or
+  writes)** on the real owned host it was mirrored from, closing the loop. **FAIL-CLOSED + OFF BY DEFAULT**:
+  fires only with an explicit enable + an owned-host allowlist + a mirror→real mapping; otherwise it skips and
+  the run stays fully contained. Optional per-probe approval + egress via the authorized lane.
 - **Grey-box fuzzer** (libFuzzer / AFL++ / Honggfuzz / Atheris / Jazzer.js) — crashes verified on reproduce.
 - **Offline vuln RAG** (NVD/KEV/EPSS/Exploit-DB/MSF/nuclei) + a **remediation** closed loop.
 - **Autonomous discover→evaluate→attack loop** with a parallel `content_discovery` sweep (one pass over a

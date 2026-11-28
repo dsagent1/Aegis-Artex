@@ -32,6 +32,31 @@ from verified_findings import FindingStore                       # hash-chained 
 from agent_hunt import MultiAgentHunt                            # the parallel mechanism under test
 
 
+def _framework_exposure_seeds(base, role="owner"):
+    """High-signal, UNLINKED framework dev/debug paths that leak config/secrets when shipped to prod.
+    Seeded as plain web GETs with a distinguishing body marker, so even a LEAN hunt (CRAWL_TOOLS=0, no
+    kali path-probing) autonomously reaches them (e.g. Symfony app_dev.php/_profiler) and the HTTP oracle
+    confirms exposure against a nonexistent-path baseline. Disable with AEGIS_FRAMEWORK_SEEDS=0."""
+    paths = [
+        ("/app_dev.php/_profiler", "status 200 and body contains Profiler"),      # Symfony profiler
+        ("/app_dev.php", "status 200 and body contains sf-toolbar"),              # Symfony web debug toolbar
+        ("/_profiler/", "status 200 and body contains Profiler"),
+        ("/phpinfo.php", "status 200 and body contains PHP Version"),             # phpinfo disclosure
+        ("/actuator/env", "status 200 and body contains activeProfiles"),         # Spring Boot actuator
+        ("/telescope/requests", "status 200 and body contains Telescope"),        # Laravel Telescope
+        ("/_ignition/health-check", "status 200 and body contains healthy"),      # Laravel Ignition
+        ("/server-status", "status 200 and body contains Apache Server Status"),  # mod_status
+    ]
+    seeds = []
+    for p, oracle in paths:
+        seeds.append({"action": "web", "surface": p, "path": p, "method": "GET",
+                      "vuln_class": "exposed-dev-interface", "technique": "framework-debug-exposure",
+                      "angle": "framework-exposure", "mechanism": "unauth config/secret disclosure",
+                      "expected_oracle": oracle, "role": role,
+                      "why_novel": "framework dev/debug interface exposed to unauth users -> config/secret disclosure"})
+    return seeds
+
+
 def build_live(objective, role, budget, base, store_path, max_seeds=None, max_angle_share=None):
     """Reproduce iterative_hunt_live.run_hunt's real setup and return (brainstorm, execute, safe_oracle,
     seeds, ih_kw, store) ready to drive MultiAgentHunt. Every step is offline-safe (falls back like run_hunt).
@@ -100,6 +125,8 @@ def build_live(objective, role, budget, base, store_path, max_seeds=None, max_an
         print(f"[live] planner unavailable ({str(e)[:80]}) -> no seeds", flush=True)
     seeds = sess.initial_seeds() if sess else []
     seeds = [dict(m, role=m.get("role", role)) for m in seeds]
+    if os.environ.get("AEGIS_FRAMEWORK_SEEDS", "1") != "0":   # unlinked framework debug paths, probed FIRST
+        seeds = _framework_exposure_seeds(base, role) + seeds
     if max_seeds is not None and len(seeds) > max_seeds:
         print(f"[live] capping seeds {len(seeds)} -> {max_seeds} (reserving budget for board novel discovery)",
               flush=True)
@@ -142,7 +169,29 @@ def build_live(objective, role, budget, base, store_path, max_seeds=None, max_an
     if os.environ.get("AEGIS_NOVEL_CODE", "1") != "0":
         try:
             from novel_code import make_code_writer
-            code_writer = make_code_writer()
+            def _probe_verify(mv, c):
+                """Run the probe on a just-written exploit and return (confirmed, ACTIONABLE feedback) so the
+                coder can iterate a miss into a working exploit (the fix-retry quality loop). Uses the
+                authenticated hunt ctx so the exploit is tested behind the login."""
+                import vectors as _v
+                res = _v.probe(mv, c or {"base": base, "session_for_role": session_for_role})
+                if res.get("probe_verified"):
+                    return True, ""
+                pr = res.get("probe") or {}
+                notes = str(pr.get("notes") or "")
+                body = str(res.get("body") or "")
+                if "ambient-marker" in notes:
+                    fix = ("the ORACLE marker also appears in a BENIGN request, so it is not exploit-caused -- "
+                           "pick a marker ONLY a successful exploit leaks (another user's value / a password "
+                           "hash), never a word already on the page")
+                else:
+                    fix = ("the marker was NOT found -> the injection likely did not execute. Check: correct "
+                           "table/column names, break out of the quote, terminate SQL comments as `-- -` (a "
+                           "bare `--` fails), match the UNION column count, and send EVERY required param "
+                           "(e.g. a form Submit button) via the right method (GET vs POST)")
+                return False, f"status={res.get('status')} bytes={len(body)}; {notes[:110]} | FIX: {fix}"
+            _verify = _probe_verify if os.environ.get("AEGIS_CODE_RETRIES", "2") != "0" else None
+            code_writer = make_code_writer(verify=_verify)
         except Exception:
             code_writer = None
     _deepen = _mutate = None
@@ -178,6 +227,23 @@ def main():
     ap.add_argument("--store", default=os.path.join(HERE, "agent_hunt_findings.jsonl"))
     args = ap.parse_args()
 
+    # DEFAULT: reserve part of the budget for board novel-discovery so the CODE-WRITERS actually engage.
+    # Without this, planner seeds saturate the budget -> board_rounds=0 -> code_writer never fires -> the
+    # hunt only REACHES surfaces (incl. authenticated ones) but never auto-WRITES an exploit for them.
+    # Override with --max-seeds (a large value disables the reservation); tune the fraction with
+    # AEGIS_RESERVE_NOVEL_FRAC (default 0.4). Disable entirely with AEGIS_RESERVE_NOVEL_FRAC=0.
+    min_board_rounds = int(os.environ.get("AEGIS_MIN_BOARD_ROUNDS", "0"))
+    if args.max_seeds is None:
+        frac = float(os.environ.get("AEGIS_RESERVE_NOVEL_FRAC", "0.4"))
+        if frac > 0:
+            reserve = max(3, int(args.budget * frac))
+            args.max_seeds = max(4, args.budget - reserve)
+            if not min_board_rounds:                        # force the reserved budget to be SPENT on the board
+                min_board_rounds = min(args.max_board_rounds, max(2, reserve // 2))
+            print(f"[live] reserving ~{reserve}/{args.budget} budget for board novel-discovery so the "
+                  f"code-writers engage (seed cap auto={args.max_seeds}, min_board_rounds={min_board_rounds}; "
+                  f"--max-seeds overrides)", flush=True)
+
     print(f"# agent_hunt_live  target={args.base}  role={args.role}  budget={args.budget}  "
           f"agents={args.agents}  per_agent_brainstorm={args.per_agent_brainstorm}  "
           f"max_board_rounds={args.max_board_rounds}", flush=True)
@@ -192,6 +258,7 @@ def main():
                           budget=args.budget, n_agents=args.agents,
                           per_agent_brainstorm=args.per_agent_brainstorm,
                           max_board_rounds=args.max_board_rounds,
+                          min_board_rounds=min_board_rounds,
                           seed_moves=seeds, **ih_kw)
 
     t0 = time.time()
@@ -212,6 +279,27 @@ def main():
         summ = f.get("summary") or f.get("claim_type") or "?"
         sev = f.get("severity", "?")
         print(f"  [{sev.upper():8}] {f.get('claim_type','?'):24} {str(summ)[:90]}", flush=True)
+
+    # LAST LEG -- close the mirroring loop: for each VERIFIED finding, optionally confirm (non-destructively,
+    # presence-only) that the same stack weakness is present on the mapped REAL host. OFF BY DEFAULT and
+    # fail-closed inside mirror_confirm: it SKIPS unless AEGIS_PROD_CONFIRM=1 + AEGIS_PROD_CONFIRM_SCOPE
+    # (owned allowlist) + AEGIS_MIRROR_REAL_MAP are set. So the run stays fully contained unless the owner
+    # explicitly authorises confirming on their real asset.
+    try:
+        import mirror_confirm as MC
+        if MC._enabled():
+            print("\n[mirror->prod] confirming verified weaknesses on the mapped real host (non-destructive)...",
+                  flush=True)
+            for f in verified:
+                tags = " ".join(str(t) for t in (f.get("coverage_tags") or []))
+                surf = next((t.split("surface:", 1)[1] for t in tags.split() if t.startswith("surface:")), "/")
+                res = MC.confirm({"vuln_class": f.get("claim_type", ""), "surface": surf or "/"},
+                                 mirror_base=args.base)
+                if res.get("status") != "skipped":
+                    print(f"  [{f.get('claim_type','?')}] -> {res.get('verdict', res.get('status'))} "
+                          f"on {res.get('real_host')} (secret_retrieved={res.get('secret_retrieved')})", flush=True)
+    except Exception as e:
+        print(f"[mirror->prod] skipped ({str(e)[:80]})", flush=True)
 
     # audit sample (CLAIM/RESULT trail proving the single-winner claim + parallel dispatch).
     print(f"\naudit lines: {len(hunt.audit)}  (sample)", flush=True)

@@ -3017,6 +3017,12 @@ _DISCOVERY_PATHS = (
     "index.php","app.php","app_dev.php","web/app.php","adminer.php","phpmyadmin/","server-status",
     "server-info",".env","config.php.bak","admin.php.bak",".git/HEAD","robots.txt",
     "admin","login","dashboard","portal","api",
+    # framework DEV/DEBUG interfaces that leak config/secrets when shipped to prod (high-signal):
+    "app_dev.php/_profiler","app_dev.php/_wdt","web/app_dev.php","web/app_dev.php/_profiler","_profiler/",
+    "config_dev.php","app_dev.php/_profiler/latest?panel=config",            # Symfony profiler/web-debug
+    "telescope/requests","_ignition/health-check","storage/logs/laravel.log",  # Laravel debug
+    "actuator","actuator/env","actuator/health","actuator/heapdump",          # Spring Boot actuator
+    "_debugbar/open","__clockwork/latest","rails/info/properties",            # misc framework debug
 )
 
 def t_content_discovery(base_url, extra_paths=None, timeout=6, workers=16):
