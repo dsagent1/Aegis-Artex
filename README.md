@@ -133,6 +133,19 @@ open-source offensive tooling.
   methodology; both lanes **self-train** from oracle-confirmed wins (few-shot), measured by a confirmable
   **reproduction benchmark**. Plus a first-class **JWT** vector, an adversarial **retester**, and a
   **relevant** (MITRE-enriched) coverage-denominator whose gaps feed the frontier to hunt.
+- **Target-aware recon to exhaustion** (`recon_sweep`) — fingerprints the target, then front-loads the
+  right per-stack battery (WordPress/Node/PHP/Symfony/Tomcat), with a **liveness pre-check** that bails
+  on an unreachable target instead of fabricating, and **fingerprinting hardened against false positives**
+  (SPA/wildcard catch-alls no longer read as Symfony; a `/wp-json` root must advertise the `wp/v2`
+  namespace to count as WordPress).
+- **Faithful mirror builds** (`provision_twin`) — builds a WordPress twin via docker-compose and only
+  returns a twin URL once it is **serving and installed** (not stuck on `install.php`), with honest
+  **plugin fidelity**: pin the exact version where available, fall back to latest, and report what is
+  missing or drifted rather than pretending.
+- **More findings oracle-verifiable** — the verify path now also handles **local/shell-proof** findings
+  (re-run a non-destructive re-proof command and assert on its output) and **passive user/login
+  disclosure** (out-of-band `UserDisclosureOracle`, e.g. a Yoast author-sitemap username leak), and
+  replays carry caller **headers** (e.g. `Host`) so vhost-routed targets verify on the right surface.
 - Runtime safety: **noise governor** (per-host pacing + 429/503 backoff), **untrusted-output nonce
   boundary**, signed **scope/authorization** gates (fail-closed).
 

@@ -121,6 +121,12 @@ CODE_FLAVOURED_ROLE = (
     "OR JS); assume https://localhost:8443 with -k / verify=False and an authenticated session.\n"
     "  3) ORACLE - the exact check that PROVES success or failure (a psql query, an HTTP status/body "
     "assertion, or a rendered-output check) plus the expected PASS condition.\n"
+    "  The ORACLE must be ROBUST and SELF-REPORTING: PRINT exactly one final verdict line - `ORACLE: PASS` "
+    "or `ORACLE: FAIL` - so a silent script is never mis-scored. Prove the hit by asserting on an HTTP "
+    "status code AND a literal MARKER SUBSTRING in the raw response body (e.g. the leaked admin email, a SQL "
+    "error string, your injected canary). Do NOT hand-roll fragile decoding (base64 padding, JWT split, "
+    "brittle regex) - a plain substring check on the raw response is enough and far more reliable. The "
+    "snippet MUST run as-is: valid indentation, stdlib or `requests` only, no undefined names.\n"
     "Output ONLY a numbered list of such suggestions - no preamble, no essay. Keep each self-contained."
 )
 # kimi-k2.7-code is a first-class exploit-CODE writer (like qwen2.5-coder); kimi-k2.6 is a strong

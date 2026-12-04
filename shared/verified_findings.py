@@ -672,22 +672,86 @@ class CallableOracle(Oracle):
         status = res if isinstance(res, str) else ("verified" if res else "rejected")
         return status, receipt
 
+class UserDisclosureOracle(Oracle):
+    """INFORMATION DISCLOSURE of an account login name (distinct from UserEnumerationOracle, which is a
+    valid/invalid DIFFERENTIAL). VERIFIED iff the response DISCLOSES a real login that is not otherwise
+    public -- the canonical shapes: a `/author/<slug>/` URL (author archive / Yoast author-sitemap /
+    `?author=N` redirect Location), or a `slug`/`user_login`/`name` value in a `wp-json/.../users` JSON
+    array. Returns the captured login(s). High-precision: requires the author-URL or users-endpoint context
+    (a bare word is never a finding) and skips obvious non-login tokens. Read-only, deterministic."""
+    _SKIP = {"admin", "admin-ajax", "wp-json", "feed", "rss", "comments", "page", "category", "tag",
+             "sitemap", "author", "user", "users", "wp-admin", "index", "api"}
+    _AUTHOR = None
+    _USERSJSON = None
+
+    def __init__(self, body="", *, status=None, location="", content_type="", oracle_id="userdisclosure@1", surface=""):
+        import re as _re
+        if UserDisclosureOracle._AUTHOR is None:
+            UserDisclosureOracle._AUTHOR = _re.compile(r"/author/([A-Za-z0-9._\-]{2,60})/?", _re.I)
+            UserDisclosureOracle._USERSJSON = _re.compile(r'"(?:slug|user_login|name)"\s*:\s*"([A-Za-z0-9._\- ]{2,60})"')
+        self.body = body if isinstance(body, str) else (json.dumps(body) if body else "")
+        self.status = status
+        self.location = str(location or "")
+        self.ct = (content_type or "").lower()
+        self.id = oracle_id
+        self.surface = surface
+
+    def check(self, finding=None):
+        hay = (self.body or "") + "\n" + (self.location or "")
+        logins = []
+        for m in UserDisclosureOracle._AUTHOR.findall(hay):
+            if m and m.lower() not in self._SKIP:
+                logins.append(m)
+        for m in UserDisclosureOracle._USERSJSON.findall(self.body or ""):
+            m = m.strip()
+            if m and m.lower() not in self._SKIP and " " not in m:   # a login slug has no space
+                logins.append(m)
+        logins = sorted(set(logins))
+        if logins:
+            return "verified", {"disclosed_logins": logins[:10], "count": len(logins), "surface": self.surface,
+                                "severity": "medium",
+                                "note": "account login name(s) disclosed: " + ", ".join(logins[:5])}
+        return "rejected", {"surface": self.surface,
+                            "note": "no login disclosed (no /author/<slug> and no users slug/name/user_login)"}
+
 class HttpOracle(Oracle):
     """Re-issue an HTTP request and assert on the response (status code + body regex).
     expected_status: int or None; body_regex: pattern that MUST match for 'verified'."""
     def __init__(self, base, method, path, *, cookie=None, json_body=None,
-                 expected_status=None, body_regex=None, absent_regex=None, oracle_id="http@1"):
+                 expected_status=None, body_regex=None, absent_regex=None, headers=None, oracle_id="http@1"):
         import requests  # local import so module loads without requests
         self._requests = requests
         self.base, self.method, self.path = base, method, path
         self.cookie, self.json_body = cookie, json_body
+        # extra request headers (e.g. Host) so the replay reaches the SAME surface the finding was proven on.
+        # Vhost-routed targets (name-based vhosts) 404 to the default vhost without the right Host header,
+        # which otherwise stamps a genuine finding 'rejected'. Merged into every request below (incl baseline).
+        self.headers = dict(headers or {})
         self.expected_status, self.body_regex, self.absent_regex = expected_status, body_regex, absent_regex
         self.id = oracle_id
+    def _hdrs(self):
+        h = dict(self.headers)
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        return h
     def check(self, finding: Finding):
+        hdrs = self._hdrs()
+        kw = {"headers": hdrs, "verify": False, "timeout": 25}
+        jb = self.json_body
+        if jb is not None:
+            if isinstance(jb, (dict, list)):
+                kw["json"] = jb                       # requests sets Content-Type: application/json
+            else:
+                # a pre-serialized body (often a JSON string). Send it RAW (no double-encoding) and, unless a
+                # Content-Type is pinned, infer application/json for a {/[ body -- a JSON POST sent without
+                # Content-Type is mis-parsed server-side (e.g. an auth-bypass payload then looks like a 500).
+                raw = jb if isinstance(jb, (str, bytes)) else str(jb)
+                kw["data"] = raw
+                s = (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw).strip()
+                if s[:1] in ("{", "[") and not any(k.lower() == "content-type" for k in hdrs):
+                    hdrs["Content-Type"] = "application/json"
         try:
-            r = self._requests.request(self.method, self.base + self.path,
-                                       headers=({"Cookie": self.cookie} if self.cookie else {}),
-                                       json=self.json_body, verify=False, timeout=25)
+            r = self._requests.request(self.method, self.base + self.path, **kw)
         except Exception as e:
             # target unreachable / transport error: we CANNOT confirm the claim (this is not a
             # refutation -- we never got to test), so return 'inconclusive' with the error on the
@@ -710,7 +774,7 @@ class HttpOracle(Oracle):
                 import random as _rnd
                 bpath = "/__aegis_nx_%d" % _rnd.randint(10 ** 6, 10 ** 7 - 1)
                 b = self._requests.request("GET", self.base + bpath,
-                                           headers=({"Cookie": self.cookie} if self.cookie else {}),
+                                           headers=self._hdrs(),
                                            verify=False, timeout=15)
                 bbody = b.text or ""
                 same_shell = (_sha256(bbody) == _sha256(body)) or (

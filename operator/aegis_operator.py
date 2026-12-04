@@ -2299,7 +2299,7 @@ def _verify_run_candidates(run_only=True):
     if _VF is None:
         return {"error": "verified-findings store unavailable", "candidates": 0, "verified": 0, "rejected": 0}
     try:
-        from verified_findings import Verifier as _Verifier, HttpOracle as _HttpOracle
+        from verified_findings import Verifier as _Verifier, HttpOracle as _HttpOracle, CallableOracle as _CallableOracle
     except Exception as e:
         return {"error": f"verifier import failed: {repr(e)[:120]}", "candidates": 0, "verified": 0, "rejected": 0}
     base = (os.environ.get("AEGIS_TARGET") or os.environ.get("AEGIS_TARGET_BASE") or "").rstrip("/")
@@ -2320,15 +2320,75 @@ def _verify_run_candidates(run_only=True):
             results.append({"finding_id": fid, "claim": claim, "verdict": "unverifiable",
                             "note": "no replayable proof request recorded"})
             continue
-        path = str(spec.get("path") or "")
-        if not base or not path:
-            results.append({"finding_id": fid, "claim": claim, "verdict": "no-target",
-                            "note": "AEGIS_TARGET and endpoint are both required to replay"})
-            continue
-        oracle = _HttpOracle(base, spec.get("method", "GET"),
-                             path if path.startswith("/") else "/" + path,
-                             json_body=spec.get("body"), expected_status=spec.get("expected_status"),
-                             body_regex=(spec.get("body_regex") or None), oracle_id="copilot-verify@0")
+        if spec.get("cmd"):
+            # SHELL / local-exec proof (e.g. privilege escalation): RE-RUN the non-destructive re-proof command
+            # in the SAME execution context the exploit used and assert on its output (ground truth), so the
+            # whole class of local/shell findings -- which have NO HTTP replay path -- can be oracle-verified
+            # instead of stamped 'unverifiable'. verify_regex (e.g. 'uid=0' or a planted flag) is the signal.
+            _cmd = str(spec["cmd"]); _rx = spec.get("regex") or None
+            def _shell_proof(_f, _cmd=_cmd, _rx=_rx):
+                try:
+                    p = subprocess.run(_cmd, shell=True, capture_output=True, text=True, encoding="utf-8",
+                                       errors="replace", timeout=180, cwd=REPO, stdin=subprocess.DEVNULL)
+                except Exception as e:
+                    return ("inconclusive", {"error": str(e)[:200], "unreachable": True})
+                out = ((p.stdout or "") + "\n" + (p.stderr or ""))
+                ok = bool(re.search(_rx, out)) if _rx else (p.returncode == 0)
+                return (("verified" if ok else "rejected"),
+                        {"rc": p.returncode, "regex": _rx, "matched": bool(ok), "out_head": out[:240]})
+            oracle = _CallableOracle(_shell_proof, "copilot-shell-verify@0")
+        else:
+            path = str(spec.get("path") or "")
+            if not base or not path:
+                results.append({"finding_id": fid, "claim": claim, "verdict": "no-target",
+                                "note": "AEGIS_TARGET and endpoint (or a verify_cmd) are required to replay"})
+                continue
+            _ppath = path if path.startswith("/") else "/" + path
+            # USER/LOGIN DISCLOSURE out-of-band verify (mirrors vectors.py:654): a leaked login in
+            # /author/<slug> or a wp-json users body is a PASSIVE info-disclosure, NOT an injection-caused
+            # marker -- so the plain status+body_regex HttpOracle (below) correctly REJECTS it even though it
+            # is a real finding (exactly why the Yoast author-sitemap candidate was oracle-rejected). For a
+            # disclosure-class claim, re-fetch the endpoint and decide with the deterministic
+            # UserDisclosureOracle (requires /author/<slug> or a users slug/name context -> high precision).
+            _dblob = (claim + " " + _ppath + " "
+                      + str((fd.get("provenance") or {}).get("vuln_class") or "") + " "
+                      + str((fd.get("provenance") or {}).get("angle") or "")).lower()
+            # EXCLUDE active-exploitation classes: an injection/bypass finding at /rest/user/login or one that
+            # "dumps usernames via SQLi" is NOT a passive disclosure -- routing it to the GET-only
+            # UserDisclosureOracle drops its POST body/payload and rejects a real finding. Those go to HttpOracle.
+            _excl = any(k in _dblob for k in
+                        ("sqli", "sql injection", "sql-injection", " injection", "inject", "bypass", "xss",
+                         "rce", "idor", "traversal", "ssrf", "csrf", "lfi", "rfi", "deserial", "upload", "command"))
+            _is_disclosure = (not _excl) and any(k in _dblob for k in
+                             ("author-sitemap", "author sitemap", "/author/", "disclos", "user-enum",
+                              "user_enum", "user enum", "username", "enumerat"))
+            if _is_disclosure:
+                _hdrs = dict(spec.get("headers") or {})
+                _hh = os.environ.get("AEGIS_HOST_HEADER")
+                if _hh and not any(k.lower() == "host" for k in _hdrs):
+                    _hdrs["Host"] = _hh
+                def _udisc_proof(_f, _url=base + _ppath, _hdrs=(_hdrs or None), _surf=_ppath):
+                    try:
+                        import requests as _rq
+                        r = _rq.get(_url, headers=_hdrs, timeout=20, verify=False, allow_redirects=False)
+                    except Exception as e:
+                        return ("inconclusive", {"error": str(e)[:200], "unreachable": True})
+                    try:
+                        from verified_findings import UserDisclosureOracle as _UDO
+                    except Exception as e:
+                        return ("inconclusive", {"error": "UDO import: " + repr(e)[:120]})
+                    v, rc = _UDO(r.text or "", status=r.status_code,
+                                 location=r.headers.get("location", ""),
+                                 content_type=r.headers.get("content-type", ""),
+                                 surface=_surf).check()
+                    rc = dict(rc or {}); rc["status_code"] = r.status_code; rc["checked"] = True
+                    return (v, rc)
+                oracle = _CallableOracle(_udisc_proof, "copilot-userdisclosure-verify@0")
+            else:
+                oracle = _HttpOracle(base, spec.get("method", "GET"), _ppath,
+                                     json_body=spec.get("body"), expected_status=spec.get("expected_status"),
+                                     body_regex=(spec.get("body_regex") or None),
+                                     headers=(spec.get("headers") or None), oracle_id="copilot-verify@0")
         try:
             fdv = verifier.verify(fid, oracle)
             results.append({"finding_id": fid, "claim": claim, "verdict": fdv.get("status"),
@@ -3129,6 +3189,8 @@ def t_fingerprint_target(url, deep=False):
              "echo; echo '<<<SYMFONY>>>';"
              " echo -n '/app_dev.php:'; curl -sS -m 12 -o /dev/null -w '%%{http_code}' '%(u)s/app_dev.php' 2>/dev/null; echo;"
              " echo -n '/app.php:'; curl -sS -m 12 -o /dev/null -w '%%{http_code}' '%(u)s/app.php' 2>/dev/null; echo\n"
+             "echo; echo '<<<CATCHALL>>>';"
+             " echo -n 'rand:'; curl -sS -m 12 -o /dev/null -w '%%{http_code}' '%(u)s/zz-nonexistent-aegis-probe-9z8x7q' 2>/dev/null; echo\n"
              "echo; echo '<<<ROBOTS>>>'; curl -sS -m 15 '%(u)s/robots.txt' 2>/dev/null | head -c 300\n") % {"u": u}
     try:
         raw = _kali(probe, timeout=160).stdout
@@ -3139,6 +3201,10 @@ def t_fingerprint_target(url, deep=False):
         except Exception: return ""
     hdr, body = seg('HDR'), seg('BODY')
     wpjson, readme, phpinfo, symfony, robots = seg('WPJSON'), seg('README'), seg('PHPINFO'), seg('SYMFONY'), seg('ROBOTS')
+    # CATCH-ALL GUARD: a SPA / wildcard route returns 200 for ANY path, which makes 200-only framework tells
+    # (notably Symfony via /app.php -> 200) fire falsely. Detect it from a random nonexistent path.
+    _cm = re.search(r'rand:\s*(\d{3})', seg('CATCHALL'))
+    catch_all = bool(_cm and _cm.group(1) == '200')
     def hv(n):
         m = re.search(r'(?im)^%s:\s*(.+)$' % re.escape(n), hdr); return m.group(1).strip() if m else ""
     server, powered = hv('Server'), hv('X-Powered-By')
@@ -3158,15 +3224,24 @@ def t_fingerprint_target(url, deep=False):
         for m in re.finditer(r'(/[a-z_]+\.php):\s*PHP Version', phpinfo, re.I):
             exposures.append('exposed phpinfo() at %s' % m.group(1))
     for m in re.finditer(r'(/app_dev\.php|/app\.php):(\d{3})', symfony):
-        if m.group(2) == '200':
+        if m.group(2) == '200' and not catch_all:   # under a catch-all, app.php->200 is the wildcard, not Symfony
             tech.add('symfony'); exposures.append('Symfony front controller reachable at %s (profiler risk)' % m.group(1))
+    # positive SPA tell (framework-agnostic): Angular/React/Vue/Next/Nuxt roots. A SPA (or a catch-all) is
+    # recorded so downstream (recon_sweep) drives the JS/REST battery instead of a wrong CMS battery.
+    if re.search(r'<app-root|ng-version=|__NEXT_DATA__|window\.__NUXT__|webpackJsonp|id=["\']root["\']|<div id=["\']app["\']', body, re.I) or catch_all:
+        tech.add('spa')
+    if catch_all:
+        notes.append('catch-all 200 (SPA/wildcard route): 200-only framework tells (e.g. Symfony /app.php) suppressed.')
     if 'JSESSIONID' in ck or 'coyote' in server.lower() or 'tomcat' in (server + body).lower(): tech.add('java-tomcat')
     if 'csrftoken' in ck or ('sessionid' in ck and 'django' in body.lower()): tech.add('django')
     if 'express' in powered.lower() or 'connect.sid' in ck: tech.add('node-express')
     if 'laravel_session' in ck: tech.add('php-laravel')
     mg = re.search(r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']([^"\']+)', body, re.I)
     gen = mg.group(1) if mg else hv('X-Generator')
-    if ('wp-content' in body) or ('wp-includes' in body) or wpjson.strip().startswith('{') or 'wordpress' in gen.lower():
+    # wp-json tell: a REAL WordPress REST root advertises the wp/v2 namespace. Requiring that (not just a
+    # body starting with '{') stops a non-WP JSON API's 404 '{...}' from being mis-detected as WordPress.
+    _wpjson_is_wp = ('wp/v2' in wpjson) or ('"namespaces"' in wpjson) or ('routes' in wpjson and 'wp-json' in wpjson)
+    if ('wp-content' in body) or ('wp-includes' in body) or _wpjson_is_wp or 'wordpress' in gen.lower():
         tech.add('wordpress'); tech.add('php')
         wv = re.search(r'wordpress[ /]([\d.]+)', gen, re.I) or re.search(r'Version ([\d.]+)', readme, re.I)
         plugins = sorted(set(re.findall(r'/wp-content/plugins/([a-z0-9\-_]+)/', body, re.I)))
@@ -3220,7 +3295,159 @@ def t_fingerprint_target(url, deep=False):
     manifest['_manifest_path'] = mpath
     return json.dumps(manifest)[:8000]
 
-_APACHE_VHOST = ("grep -q '^Listen __PORT__' /etc/apache2/ports.conf || echo 'Listen __PORT__' >> /etc/apache2/ports.conf\n"
+def t_recon_sweep(url, deep=False):
+    """DETERMINISTIC, TARGET-AWARE recon-to-exhaustion in ONE call. Fingerprints the target, then AUTO-SELECTS
+    and runs the exhaustive tool battery that fits THIS stack (WordPress -> wpscan --enumerate + Yoast
+    author-sitemap; Node/Express -> REST/API + JS/source-map + endpoint mining; PHP -> nikto + sensitive
+    files; Symfony -> profiler; Tomcat -> manager; ALWAYS -> whatweb, nmap -sV, nuclei tech/exposure/misconfig,
+    ffuf dir brute, robots/sitemap/.well-known/.git/.env). Missing tools are installed on demand. The LLM does
+    NOT decide each step -- the free local tools do the enumerating; call this FIRST, then react to its output.
+    Returns a per-step coverage inventory. Non-destructive recon only."""
+    if not re.match(r'^https?://', str(url), re.I):
+        return json.dumps({"error": "only http(s) URLs allowed"})
+    u = url.replace('"', '').replace('$', '').replace("'", "").rstrip('/')
+    m = re.match(r'^(https?)://([^/]+)', u)
+    scheme, netloc = m.group(1), m.group(2)
+    host = netloc.split(':')[0]
+    port = netloc.split(':')[1] if ':' in netloc else ('443' if scheme == 'https' else '80')
+    # LIVENESS PRE-CHECK: if the target is DOWN, bail clearly instead of letting the fingerprint
+    # FABRICATE a stack from empty/garbage responses (a dead DVWA once yielded a bogus "WordPress 7.1.5").
+    try:
+        _code = _kali("curl -sk -o /dev/null -w '%%{http_code}' -m 10 '%s/' 2>/dev/null" % u, timeout=25).stdout.strip()
+    except Exception:
+        _code = "000"
+    if _code in ("", "000"):
+        return json.dumps({"error": "target unreachable (HTTP %s) -- not fingerprinting; the container may be "
+                           "down/restarting. Bring it up and retry recon_sweep." % (_code or "000"),
+                           "target": u, "reachable": False})
+    # fingerprint first (also auto-runs the RAG per component) -> drives tool selection
+    try:
+        fp = json.loads(t_fingerprint_target(u))
+    except Exception as e:
+        fp = {"error": "fingerprint failed: " + repr(e)[:120], "tech": []}
+    tech = set(fp.get("tech") or [])
+    cms = fp.get("cms") or {}
+
+    # SPA CATCH-ALL GUARD: a Single-Page App (Angular/React/Vue) returns 200 for ANY path -- it routes
+    # everything to index.html -- which fools 200-based fingerprints (e.g. Symfony inferred from /app.php
+    # -> 200 is really just the SPA fallback, as happens with OWASP Juice Shop). Probe a random nonexistent
+    # path: if it 200s, distrust 200-based tells and drive the Node/SPA battery instead of the wrong one.
+    spa = False
+    try:
+        import uuid as _uuid
+        _rp = "/zz-nonexistent-" + _uuid.uuid4().hex[:12]
+        _chk = _kali("curl -sk -o /dev/null -w '%%{http_code}' -m 10 '%s%s'" % (u, _rp), timeout=30).stdout.strip()
+        spa = _chk.endswith("200")
+    except Exception:
+        pass
+    if spa:
+        tech.discard("symfony")      # /app.php 200 was the SPA catch-all, not a Symfony front controller
+        tech.add("node-express")     # treat as Node/SPA -> REST/API + JS/source-map battery
+
+    steps = []   # (label, shell snippet with URL/HOST/PORT placeholders)
+    # ---------- ALWAYS: fingerprint + posture + content discovery ----------
+    steps.append(("whatweb", "ensure whatweb; timeout 45 whatweb -a3 --no-errors URL 2>/dev/null | head -c 1500"))
+    steps.append(("nmap_sv", "ensure nmap; timeout 70 nmap -sV -Pn -T4 -p PORT,80,443 HOST 2>/dev/null | grep -E '^[0-9]|Service|OS' | head -20"))
+    steps.append(("exposed_files",
+                  "for p in robots.txt sitemap.xml sitemap_index.xml .well-known/security.txt .git/HEAD .env "
+                  "server-status .DS_Store backup.zip config.php.bak; do "
+                  "c=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 URL/$p); echo \"$p -> $c\"; done"))
+    steps.append(("nuclei_exposure",
+                  "ensure nuclei; timeout 140 nuclei -u URL -tags tech,exposure,misconfiguration,default-login "
+                  "-severity info,low,medium,high,critical -silent -nc -timeout 8 2>/dev/null | head -60"))
+    steps.append(("ffuf_dirs",
+                  "WL=/usr/share/wordlists/dirb/common.txt; [ -f \"$WL\" ] || WL=/usr/share/seclists/Discovery/Web-Content/common.txt; "
+                  "[ -f \"$WL\" ] || WL=/usr/share/wordlists/dirbuster/directory-list-2.3-small.txt; "
+                  "ensure ffuf; timeout 90 ffuf -u URL/FUZZ -w \"$WL\" -mc 200,204,301,302,307,401,403 -t 50 -s 2>/dev/null | head -50"))
+    # ---------- WORDPRESS ----------
+    if "wordpress" in tech:
+        steps.append(("wpscan",
+                      "command -v wpscan >/dev/null 2>&1 || gem install wpscan >/dev/null 2>&1 || apt-get install -y wpscan >/dev/null 2>&1; "
+                      "timeout 180 wpscan --url URL --enumerate ap,at,u,vp,vt --random-user-agent --no-banner "
+                      "--format cli-no-color --disable-tls-checks 2>&1 | head -90"))
+        steps.append(("yoast_author_sitemap",
+                      "echo 'author-sitemap.xml:'; curl -sk -m 12 URL/author-sitemap.xml | grep -oE '/author/[a-zA-Z0-9_.-]+' | sort -u | head; "
+                      "echo -n '/?author=1 -> '; curl -sk -o /dev/null -w '%{http_code}\\n' -m 10 'URL/?author=1'; "
+                      "echo -n '/wp-json/wp/v2/users -> '; curl -sk -o /dev/null -w '%{http_code}\\n' -m 10 URL/wp-json/wp/v2/users"))
+        steps.append(("nuclei_wordpress",
+                      "timeout 90 nuclei -u URL -tags wordpress -silent -nc -timeout 8 2>/dev/null | head -40"))
+    # ---------- NODE / EXPRESS / SPA ----------
+    if "node-express" in tech or "spa" in tech or (not tech) or "node" in " ".join(tech):
+        steps.append(("rest_api_surface",
+                      "for p in rest/admin/application-version rest/admin/application-configuration rest/products/search "
+                      "rest/user/login api api/Users api/Products api/Challenges metrics ftp encryptionkeys snippets "
+                      "swagger swagger.json api-docs .well-known/security.txt; do "
+                      "c=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 URL/$p); echo \"$p -> $c\"; done"))
+        steps.append(("js_sourcemaps",
+                      "echo 'bundled js:'; curl -sk -m 12 URL | grep -oE '(src|href)=\"[^\"]+\\.js\"' | head; "
+                      "for j in main.js runtime.js polyfills.js vendor.js; do "
+                      "echo -n \"$j.map -> \"; curl -sk -o /dev/null -w '%{http_code}\\n' -m 10 URL/$j.map; done"))
+        # AUTO-DRILL (deterministic follow-up so the LLM doesn't hand-curl): if a discovered path is a
+        # directory LISTING, dump its entries; if Swagger/OpenAPI is present, pull the spec's paths.
+        steps.append(("autodrill_dirs_and_api",
+                      "for d in ftp encryptionkeys support/logs; do b=$(curl -sk -m 12 URL/$d/); "
+                      "if echo \"$b\" | grep -qiE 'index of|listing directory|<a href'; then "
+                      "echo \"### /$d/ (listing):\"; echo \"$b\" | grep -oiE '<a href=\"[^\"]+\"' | sed 's/.*href=\"//;s/\"//' | grep -v '^\\.\\./' | head -40; fi; done; "
+                      "for s in api-docs/swagger.json swagger.json api-docs/openapi.json openapi.json; do "
+                      "sp=$(curl -sk -m 12 URL/$s); if echo \"$sp\" | grep -q '\"paths\"'; then "
+                      "echo \"### $s paths:\"; echo \"$sp\" | grep -oE '\"/[^\"]+\"[ ]*:[ ]*\\{' | grep -oE '\"/[^\"]+\"' | sort -u | head -60; break; fi; done"))
+    # ---------- PHP (non-WordPress) ----------
+    if "php" in tech and "wordpress" not in tech:
+        steps.append(("nikto", "ensure nikto; timeout 150 nikto -h URL -maxtime 130 -nointeractive 2>/dev/null | grep -E '\\+ ' | head -40"))
+        steps.append(("php_sensitive",
+                      "for p in phpinfo.php info.php p.php config.php config.php.bak .env .env.bak composer.json "
+                      "vendor/ storage/logs/laravel.log app/config/parameters.yml; do "
+                      "c=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 URL/$p); echo \"$p -> $c\"; done"))
+    # ---------- SYMFONY ----------
+    if "symfony" in tech:
+        steps.append(("symfony_profiler",
+                      "for p in app_dev.php app_dev.php/_profiler _profiler _profiler/latest app.php; do "
+                      "c=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 URL/$p); echo \"$p -> $c\"; done"))
+    # ---------- JAVA / TOMCAT ----------
+    if "java-tomcat" in tech:
+        steps.append(("tomcat_manager",
+                      "for p in manager/html host-manager/html examples/ docs/; do "
+                      "c=$(curl -sk -o /dev/null -w '%{http_code}' -m 10 URL/$p); echo \"$p -> $c\"; done; "
+                      "timeout 60 nuclei -u URL -tags tomcat -silent -nc 2>/dev/null | head -20"))
+
+    # assemble ONE kali script: install helper + each step delimited by markers
+    pre = ("ensure(){ command -v \"$1\" >/dev/null 2>&1 || (apt-get install -y \"$1\" >/dev/null 2>&1); }\n")
+    body = []
+    for label, snip in steps:
+        snip = snip.replace("URL", u).replace("HOST", host).replace("PORT", port)
+        body.append("echo '<<<STEP:%s>>>'\n%s\necho" % (label, snip))
+    script = pre + "\n".join(body)
+    try:
+        raw = _kali(script, timeout=(900 if deep else 600)).stdout
+    except Exception as e:
+        return json.dumps({"error": "sweep run failed: " + repr(e)[:160],
+                           "fingerprint": {"tech": sorted(tech), "cms": cms}})
+
+    # parse per-step output
+    results = []
+    surfaces = []
+    for label, _ in steps:
+        try:
+            seg = raw.split("<<<STEP:%s>>>" % label, 1)[1].split("<<<STEP:", 1)[0].strip()
+        except Exception:
+            seg = ""
+        results.append({"step": label, "out": seg[:1200]})
+        # harvest non-404 surfaces from the "path -> code" style steps
+        for mm in re.finditer(r'(/?[A-Za-z0-9_./?=-]+)\s*->\s*(\d{3})', seg):
+            code = mm.group(2)
+            if code not in ("404", "000"):
+                surfaces.append({"path": mm.group(1), "code": code})
+    out = {"target": u, "fingerprint": {"tech": sorted(tech), "spa_catchall": spa,
+                                        "versions": fp.get("versions"), "cms": cms,
+                                        "known_vulns": (fp.get("known_vulns") or [])[:5]},
+           "battery": [s[0] for s in steps],
+           "live_surfaces": surfaces[:60],
+           "steps": results,
+           "note": "Deterministic target-aware recon battery (auto-selected from fingerprint). "
+                   "Analyze live_surfaces + each step's out; non-404 = real surface to pursue."}
+    return json.dumps(out)[:12000]
+
+_APACHE_VHOST =("grep -q '^Listen __PORT__' /etc/apache2/ports.conf || echo 'Listen __PORT__' >> /etc/apache2/ports.conf\n"
                  "cat > /etc/apache2/sites-available/twin___NAME__.conf <<'VH'\n"
                  "<VirtualHost *:__PORT__>\n"
                  "    DocumentRoot __DROOT__\n"
@@ -3269,6 +3496,79 @@ _DOCKER_LEGACY_TPL = ("command -v docker >/dev/null 2>&1 || { DEBIAN_FRONTEND=no
                       "docker run -d --name twin___NAME__ -p __PORT__:80 -v __DROOT__:/var/www/html -v __DROOT__/php.ini:/usr/local/etc/php/conf.d/twin.ini __IMAGE__ >/dev/null 2>&1\n"
                       "sleep 5\n")
 
+# WordPress twin via DOCKER COMPOSE -- reliable + fast (official cached images) + CONFIRMABLE. Pins the WP
+# core version and the fingerprinted plugins at their versions via wp-cli. Faithful on what matters for
+# WP/plugin testing (core+plugin versions, PHP major); the web server differs from a bespoke OLS/CyberPanel
+# origin (noted as a fidelity gap). Written to a build script and run as a file in Kali (so shell loops work).
+_WP_COMPOSE_TPL = (
+    "# NOTE: deliberately NO 'set -e' -- the readiness curl exits non-zero until WP is up, and under set -e a\n"
+    "# `code=$(curl ...)` assignment would abort the whole script before install. Error handling is explicit\n"
+    "# (retry loops + || true), and the caller's Python confirm gate rejects a twin that is not actually up.\n"
+    "command -v docker >/dev/null 2>&1 || { DEBIAN_FRONTEND=noninteractive apt-get update >/dev/null 2>&1; "
+    "DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-plugin >/dev/null 2>&1; }\n"
+    "service docker start >/dev/null 2>&1 || (dockerd >/tmp/dockerd.log 2>&1 &)\n"
+    "for i in $(seq 1 20); do docker info >/dev/null 2>&1 && break; sleep 2; done\n"
+    "mkdir -p __DROOT__ && cd __DROOT__\n"
+    "cat > docker-compose.yml <<'YML'\n"
+    "services:\n"
+    "  db:\n"
+    "    image: mariadb:11\n"
+    "    environment:\n"
+    "      MARIADB_ROOT_PASSWORD: __DBPASS__\n"
+    "      MARIADB_DATABASE: wordpress\n"
+    "      MARIADB_USER: wp\n"
+    "      MARIADB_PASSWORD: __DBPASS__\n"
+    "    healthcheck:\n"
+    "      test: [\"CMD-SHELL\",\"mariadb-admin ping -h 127.0.0.1 -uroot -p__DBPASS__ 2>/dev/null || mysqladmin ping -h 127.0.0.1 -uroot -p__DBPASS__\"]\n"
+    "      interval: 5s\n"
+    "      timeout: 5s\n"
+    "      retries: 40\n"
+    "  wp:\n"
+    "    image: wordpress:__PHPTAG__\n"
+    "    depends_on:\n"
+    "      db:\n"
+    "        condition: service_healthy\n"
+    "    ports:\n"
+    "      - \"127.0.0.1:__PORT__:80\"\n"
+    "    environment:\n"
+    "      WORDPRESS_DB_HOST: db\n"
+    "      WORDPRESS_DB_USER: wp\n"
+    "      WORDPRESS_DB_PASSWORD: __DBPASS__\n"
+    "      WORDPRESS_DB_NAME: wordpress\n"
+    "    volumes:\n"
+    "      - wpdata:/var/www/html\n"
+    "volumes:\n"
+    "  wpdata:\n"
+    "YML\n"
+    "docker compose -p twin___NAME__ down -v >/dev/null 2>&1 || true\n"
+    "docker compose -p twin___NAME__ up -d\n"
+    "code=000\n"
+    "for i in $(seq 1 60); do code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:__PORT__/ 2>/dev/null || echo 000); "
+    "[ \"$code\" != \"000\" ] && [ -n \"$code\" ] && break; sleep 3; done\n"
+    "echo \"WP_HTTP_AFTER_UP=$code\"\n"
+    "WPC=$(docker compose -p twin___NAME__ ps -q wp)\n"
+    "NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' \"$WPC\" | head -1)\n"
+    # wp-cli runs in a SEPARATE container; the official wordpress wp-config.php reads DB settings from env at
+    # runtime (getenv WORDPRESS_DB_HOST ?: 'mysql'), so the cli container MUST get the same DB env or it falls
+    # back to 'mysql' and cannot connect. Pass them through.\n"
+    "CLI=\"docker run --rm --network $NET --volumes-from $WPC -u 33:33 "
+    "-e WORDPRESS_DB_HOST=db -e WORDPRESS_DB_USER=wp -e WORDPRESS_DB_PASSWORD=__DBPASS__ -e WORDPRESS_DB_NAME=wordpress "
+    "wordpress:cli-__CLITAG__\"\n"
+    "INSTALLED=0\n"
+    "for i in $(seq 1 12); do\n"
+    "  if $CLI wp core install --url=http://127.0.0.1:__PORT__ --title='Twin of __HOST__' --admin_user=admin --admin_password='__ADMINPASS__' --admin_email=admin@twin.test --skip-email 2>>/tmp/twin___NAME__.wpcli.log; then INSTALLED=1; break; fi\n"
+    "  if $CLI wp core is-installed 2>/dev/null; then INSTALLED=1; break; fi\n"
+    "  sleep 5\n"
+    "done\n"
+    "echo \"WP_INSTALLED=$INSTALLED\"\n"
+    "if [ \"$INSTALLED\" = \"1\" ]; then\n"
+    "  if [ -n \"__WPVER__\" ]; then $CLI wp core update --version=__WPVER__ --force 2>>/tmp/twin___NAME__.wpcli.log || true; $CLI wp core update-db >/dev/null 2>&1 || true; fi\n"
+    "__PLUGINS__"
+    "  $CLI wp plugin list --fields=name,status,version --format=csv > __DROOT__/_twin_plugins.csv 2>/dev/null || true\n"
+    "fi\n"
+    "echo TWIN_BUILD_DONE\n"
+)
+
 def t_provision_twin(manifest, name=None, port=None):
     """Build a LOCAL twin of a fingerprinted target inside Kali from a MANIFEST (a dict, a JSON string, or a
     path to a manifest.json from fingerprint_target). Installs the matching server/language/CMS(+plugins at
@@ -3304,26 +3604,37 @@ def t_provision_twin(manifest, name=None, port=None):
         gaps.append("Symfony app_dev.php is a profiler STUB (real routes/config need source); real mod_security WAF and config.php gate not mirrored")
         script = ("set -e\n" + body).replace('__DROOT__', droot).replace('__PORT__', str(port)).replace('__NAME__', name).replace('__HOST__', host)
     elif 'wordpress' in tech:
-        dbn = "twin_%d" % (abs(hash(name)) % 99999)
         wpver = re.sub(r'[^0-9.]', '', (cms.get('version') or '').strip())
+        # PHP major -> official wordpress image tag (apache) + wp-cli tag. Default php8.2.
+        _pm = '.'.join(php_ver.split('.')[:2]) if php_ver else ''
+        _phpmajor = _pm if _pm in ('7.4', '8.0', '8.1', '8.2', '8.3', '8.4') else '8.2'
+        phptag = 'php%s-apache' % _phpmajor
+        clitag = 'php%s' % _phpmajor
         plug = ""
         for pl in cms.get('plugins', []):
             slug = re.sub(r'[^a-z0-9\-_]', '', str(pl.get('slug', '')).lower())
             v = re.sub(r'[^0-9.]', '', str(pl.get('version', '')))
-            if slug:
-                plug += ("wp plugin install %s --allow-root --path=__DROOT__ %s--activate >/dev/null 2>&1 || true\n"
-                         % (slug, ("--version=%s " % v if v else "")))
-        # Twin creds: env-overridable, else a fresh RANDOM secret per build (no hardcoded password in
-        # the repo). Local, loopback-only throwaway twin; set AEGIS_TWIN_ADMIN_PASS/AEGIS_TWIN_DB_PASS
-        # if you need to log into it.
+            if slug and v:
+                # FALL BACK to what's available: exact version -> latest free version -> give up. Covers a
+                # wp.org plugin whose exact version is gone, and lets a premium slug (no wp.org presence) fail
+                # cleanly to the missing-report rather than blocking.
+                plug += ("$CLI wp plugin install %s --version=%s --activate >/dev/null 2>&1 "
+                         "|| $CLI wp plugin install %s --activate >/dev/null 2>&1 || true\n" % (slug, v, slug))
+            elif slug:
+                plug += ("$CLI wp plugin install %s --activate >/dev/null 2>&1 || true\n" % slug)
+        # Twin creds: env-overridable, else a fresh RANDOM secret per build (no hardcoded password in the repo).
         tw_admin = os.environ.get("AEGIS_TWIN_ADMIN_PASS") or ("Twin-" + secrets.token_urlsafe(12))
         tw_db = os.environ.get("AEGIS_TWIN_DB_PASS") or secrets.token_urlsafe(12)
-        body = (_WP_TPL.replace('__VERFLAG__', ('--version=%s' % wpver) if wpver else '')
-                       .replace('__PLUGINS__', plug).replace('__DBN__', dbn)
-                       .replace('__ADMINPASS__', tw_admin).replace('__DBPASS__', tw_db) + _APACHE_VHOST)
-        provisioned.append("WordPress %s + %d plugin(s) on Apache/PHP" % (wpver or '(latest)', len(cms.get('plugins', []))))
-        gaps.append("fresh DB + default content -- production posts/users/config not mirrored")
-        script = ("set -e\n" + body).replace('__DROOT__', droot).replace('__PORT__', str(port)).replace('__NAME__', name).replace('__HOST__', host)
+        script = (_WP_COMPOSE_TPL.replace('__WPVER__', wpver).replace('__PHPTAG__', phptag)
+                  .replace('__CLITAG__', clitag).replace('__PLUGINS__', plug)
+                  .replace('__ADMINPASS__', tw_admin).replace('__DBPASS__', tw_db)
+                  .replace('__DROOT__', droot).replace('__PORT__', str(port))
+                  .replace('__NAME__', name).replace('__HOST__', host))
+        provisioned.append("WordPress %s + %d plugin(s) via docker-compose (wordpress:%s + mariadb:11)"
+                           % (wpver or '(image default)', len(cms.get('plugins', [])), phptag))
+        gaps.append("fresh DB + default content (production posts/users/config not mirrored); web server is the "
+                    "official wordpress(apache) image, not the target's OpenLiteSpeed/CyberPanel -- app/plugin "
+                    "layer is faithful, server-layer quirks are not")
     elif 'php' in tech:
         body = _PHP_TPL + _APACHE_VHOST
         provisioned.append("Apache + PHP (placeholder app)")
@@ -3347,14 +3658,62 @@ def t_provision_twin(manifest, name=None, port=None):
     except Exception as e:
         return json.dumps({"error": repr(e)[:200], "build_script": spath})
     url = "http://127.0.0.1:%d" % port
-    try:
-        status = _kali("curl -s -o /dev/null -w '%%{http_code}' %s/ 2>/dev/null" % url, timeout=30).stdout.strip()
-    except Exception:
-        status = "?"
-    return json.dumps({"twin_url": url, "http_status": status, "provisioned": provisioned,
-                       "fidelity_gaps": gaps, "build_script": spath, "stdout_tail": p.stdout[-800:],
-                       "stderr_tail": p.stderr[-400:],
-                       "note": "Run intrusive tests against twin_url, NOT the live target. Fidelity is stack-level only."})
+    # CONFIRM the twin actually serves AND is INSTALLED before returning a twin_url (poll in Python; no bash
+    # $vars via _kali). A fresh WP bounces / -> /wp-admin/install.php; that is NOT a usable twin, so require
+    # that it is serving and NOT redirecting to the install screen.
+    status = "000"; redir = ""; confirmed = False
+    for _ in range(15):
+        try:
+            r = _kali("curl -s -o /dev/null -w '%%{http_code} %%{redirect_url}' %s/ 2>/dev/null" % url, timeout=20).stdout.strip()
+        except Exception:
+            r = ""
+        parts = r.split(None, 1)
+        status = parts[0] if parts else "000"
+        redir = parts[1] if len(parts) > 1 else ""
+        if status[:1] in ("2", "3") and "install.php" not in redir:
+            confirmed = True; break
+        time.sleep(3)
+    # PLUGIN FIDELITY: compare requested vs actually-installed. Premium plugins (e.g. Elementor Pro) are not
+    # on wordpress.org, so `wp plugin install` cannot fetch them -- report them as a gap, never a silent skip.
+    plugins_installed, plugins_missing, plugins_drifted = {}, [], []
+    if 'wordpress' in tech and confirmed:
+        try:
+            csv = _kali("cat %s/_twin_plugins.csv 2>/dev/null" % droot, timeout=20).stdout
+        except Exception:
+            csv = ""
+        for ln in csv.splitlines():
+            parts = [c.strip() for c in ln.split(',')]
+            if len(parts) >= 3 and parts[0] and parts[0] != 'name':
+                plugins_installed[parts[0]] = parts[2]
+        for pl in cms.get('plugins', []):
+            slug = re.sub(r'[^a-z0-9\-_]', '', str(pl.get('slug', '')).lower())
+            want = re.sub(r'[^0-9.]', '', str(pl.get('version', '')))
+            if not slug:
+                continue
+            if slug not in plugins_installed:
+                plugins_missing.append(slug + (("@" + want) if want else ""))
+            elif want and plugins_installed[slug] and plugins_installed[slug] != want:
+                plugins_drifted.append("%s wanted %s got %s" % (slug, want, plugins_installed[slug]))
+        if plugins_missing:
+            gaps.append("plugin(s) NOT reproduced -- not on wordpress.org (premium/paid, e.g. Elementor Pro) or "
+                        "slug not found, and no free fallback exists: %s. The twin is missing these; test them "
+                        "against the live target only if authorized, or supply the plugin zip." % ", ".join(plugins_missing))
+        if plugins_drifted:
+            gaps.append("plugin version drift -- the exact version was unavailable on wordpress.org so the "
+                        "closest available (latest) was installed instead: %s" % ", ".join(plugins_drifted))
+    out = {"twin_url": (url if confirmed else None), "confirmed": confirmed, "http_status": status,
+           "provisioned": provisioned, "fidelity_gaps": gaps, "build_script": spath,
+           "plugins_installed": plugins_installed, "plugins_missing": plugins_missing,
+           "plugins_drifted": plugins_drifted,
+           "stdout_tail": p.stdout[-1000:], "stderr_tail": p.stderr[-400:]}
+    if confirmed:
+        out["note"] = ("Twin CONFIRMED serving (HTTP %s). Run intrusive tests against twin_url, NOT the live "
+                       "target. Fidelity is app/plugin-level." % status)
+    else:
+        out["error"] = ("twin NOT confirmed up (HTTP %s) -- do NOT treat it as built. It may still be pulling "
+                        "images or wp-cli failed; inspect stdout_tail / build_script, or run "
+                        "`docker compose -p twin_%s logs`, then retry." % (status, name))
+    return json.dumps(out)
 
 def t_crack_hashes(hashes, hash_format="raw-md5", wordlist=None, add_wordlist_url=None, rules=True, incremental_max=0):
     """Crack password hashes with john inside Kali. Tries standard wordlists (rockyou, john's password.lst),
@@ -3659,6 +4018,14 @@ TOOLS = {
  "fingerprint_target": (t_fingerprint_target, False, _spec("fingerprint_target",
     "LIGHT non-intrusive fingerprint of an external target (server/language/CMS+version/plugins, PHP/Symfony "
     "exposures) via Kali (VPN egress). Writes a manifest for provision_twin. Safe recon -- no exploitation.",
+    {"url": {"type": "string"}, "deep": {"type": "boolean"}}, ["url"])),
+ "recon_sweep": (t_recon_sweep, False, _spec("recon_sweep",
+    "DETERMINISTIC, TARGET-AWARE recon-to-exhaustion in ONE call: fingerprints the target, then AUTO-SELECTS and "
+    "runs the exhaustive tool battery for THIS stack (WordPress->wpscan --enumerate + Yoast author-sitemap; "
+    "Node/Express->REST/API + JS/source-map mining; PHP->nikto + sensitive files; Symfony->profiler; Tomcat->manager; "
+    "ALWAYS->whatweb, nmap -sV, nuclei tech/exposure/misconfig, ffuf dir brute, robots/sitemap/.well-known/.git/.env). "
+    "Missing tools install on demand. The FREE local tools do the enumerating -- the LLM does NOT pick each step. "
+    "Call this FIRST on a target, then react to live_surfaces + each step's output. Non-destructive recon.",
     {"url": {"type": "string"}, "deep": {"type": "boolean"}}, ["url"])),
  "provision_twin": (t_provision_twin, False, _spec("provision_twin",
     "Build a LOCAL twin of a fingerprinted target in Kali from a manifest (dict / JSON / manifest.json path): "
@@ -4213,8 +4580,9 @@ CHAT_MAX_ITER = 60         # max reason/act cycles per chat turn (room to babysi
 _LOOP_GUARD_TOOLS = {"run_command", "run_background", "apply_edit", "write_file", "submit_aegis_task", "run_tool"}
 # STACK tools: the proven, structured machinery (discovery/planner/RAG/Kali/oracle/task-relay) as opposed to
 # free-form run_command/write_file improvisation. AEGIS_REQUIRE_STACK=1 forces the agent to actually use at
-# least one of these before finish() -- AND keeps the verify/execute/record finish-gates armed even in chat.
-_STACK_TOOLS = {"content_discovery", "fingerprint_target", "plan_and_execute", "record_finding",
+# least one of these before finish() -- AND keeps the verify/execute/record finish-gates armed even in chat
+# (they are otherwise off in --chat). Lets the owner A/B "freewheeling vs. stack-forced" behaviour.
+_STACK_TOOLS = {"content_discovery", "fingerprint_target", "recon_sweep", "plan_and_execute", "record_finding",
                 "verify_findings", "rag_search", "exploit_search", "run_tool", "run_in_kali",
                 "submit_aegis_task", "resume_task", "provision_twin", "crack_hashes", "hunt"}
 def _require_stack():
